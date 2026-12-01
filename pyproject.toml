@@ -13,6 +13,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "python-telegram-bot[job-queue]>=22.8",
+    "tzdata>=2026.6",
 ]
 
 [project.scripts]

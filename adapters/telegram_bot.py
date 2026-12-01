@@ -3,7 +3,14 @@ import logging
 import os
 from datetime import datetime, timezone
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -15,50 +22,59 @@ from telegram.ext import (
 
 from core.agent import chat_with_assistant, format_proactive_alert
 from core.database import (
+    deactivate_rule,
     get_all_state,
     get_chat_id,
+    get_location,
     init_db,
     mark_rule_triggered,
     save_chat_id,
+    save_location,
     snooze_rule,
     upsert_item,
 )
 from core.evaluator import evaluate_rules
 from core.weather import get_48h_forecast
 
-# Load GEMINI_API_KEY and TELEGRAM_BOT_TOKEN from the .env file
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("telegram-adapter")
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Runs when you send /start. Saves your chat_id so proactive alerts know where to go."""
+    """Saves chat_id and offers a one-tap button to share your current location."""
     save_chat_id(update.effective_chat.id)
+
+    location_keyboard = ReplyKeyboardMarkup(
+        [[KeyboardButton("📍 Share My Location", request_location=True)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
     await update.message.reply_text(
-        "Proactive Assistant connected! I'm tracking your car's oil interval and local weather windows.\n\n"
-        "Try telling me:\n"
+        "Proactive Assistant connected! I'm tracking your car's oil interval, reminders, and local weather windows.\n\n"
+        "Tap '📍 Share My Location' below so weather forecasts match where you are, or try telling me:\n"
         "• 'My odometer is now 144,200 km'\n"
+        "• 'Remember gift on Friday'\n"
         "• 'Remind me to bring balcony plants inside if temp drops below 2C'\n"
-        "• Send /check to run a proactive check right now."
+        "• Send /check to run a proactive check right now.",
+        reply_markup=location_keyboard,
     )
 
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Runs when you send /status. Displays everything currently saved in SQLite."""
+    """Displays your saved coordinates, tracked items, and active rule count."""
     state = get_all_state()
+    lat, lon = get_location()
     await update.message.reply_text(
-        f"Current State:\n{state['items']}\n\nActive Rules: {len(state['rules'])}"
+        f"Saved Location: {lat:.4f}, {lon:.4f}\n\n"
+        f"Tracked Items:\n{state['items']}\n\n"
+        f"Active Rules: {len(state['rules'])}"
     )
 
 
 async def run_proactive_check(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Background worker that runs automatically every 6 hours (or when you send /check):
-    1. Fetches the 48h weather forecast.
-    2. Evaluates all rules in SQLite.
-    3. Sends a Telegram message with 'Done' and 'Snooze 48h' buttons for any triggered rule.
-    """
+    """Evaluates all active rules against current weather/clock and sends Telegram alerts."""
     chat_id = get_chat_id()
     if not chat_id:
         return
@@ -68,7 +84,6 @@ async def run_proactive_check(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     for alert in triggered:
         rule = alert["rule"]
-        # Run Gemini formatting in a background thread so Telegram stays responsive
         message_text = await asyncio.to_thread(format_proactive_alert, alert)
         keyboard = InlineKeyboardMarkup([
             [
@@ -79,18 +94,41 @@ async def run_proactive_check(context: ContextTypes.DEFAULT_TYPE) -> None:
         await context.bot.send_message(chat_id=chat_id, text=message_text, reply_markup=keyboard)
         mark_rule_triggered(rule["id"])
 
+        # One-off clock reminders deactivate automatically after firing once
+        if rule["trigger_type"] == "scheduled_time":
+            deactivate_rule(rule["id"])
+
 
 async def check_now_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Runs when you send /check—manually triggers the background rule check right away."""
+    """Manually triggers the rule evaluator right away."""
     save_chat_id(update.effective_chat.id)
     await update.message.reply_text("Checking weather forecast and rules...")
     await run_proactive_check(context)
 
 
+async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Saves coordinates when you tap 'Share My Location' or send a location pin."""
+    msg = update.effective_message
+    if not msg or not msg.location:
+        return
+
+    loc = msg.location
+    save_chat_id(update.effective_chat.id)
+    save_location(loc.latitude, loc.longitude)
+
+    # Only send a confirmation reply on the initial pin (avoid spamming during Live Location moves)
+    if update.message:
+        await update.message.reply_text(
+            f"Location saved ({loc.latitude:.4f}, {loc.longitude:.4f}). "
+            "Future weather forecasts and pre-freeze rules will use this location.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
+
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Runs when you tap 'Done' or 'Snooze 48h' under an alert message."""
+    """Handles 'Done' and 'Snooze 48h' inline button clicks."""
     query = update.callback_query
-    await query.answer()  # Stops the loading spinner on the Telegram button
+    await query.answer()
     parts = query.data.split(":")
     action = parts[0]
     rule_id = int(parts[1])
@@ -107,29 +145,28 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Runs for every normal text message you send to the bot."""
+    """Routes free-text chat messages to Gemini with live weather context."""
     save_chat_id(update.effective_chat.id)
     await update.message.chat.send_action("typing")
     forecast = await get_48h_forecast()
-    # Offload the synchronous Gemini API call to a worker thread so the bot never freezes
     reply = await asyncio.to_thread(chat_with_assistant, update.message.text, forecast)
     await update.message.reply_text(reply)
 
 
 def main() -> None:
-    """Entry point: initializes SQLite, registers commands/handlers, starts the scheduler, and polls Telegram."""
+    """Initializes SQLite, registers handlers, starts the 30s background checker, and polls Telegram."""
     init_db()
     app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
 
-    # Register slash commands, inline button clicks, and normal text messages
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("check", check_now_cmd))
     app.add_handler(CallbackQueryHandler(handle_button))
+    app.add_handler(MessageHandler(filters.LOCATION, handle_location))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    # Schedule run_proactive_check to run every 21,600 seconds (6 hours), starting 15s after boot
-    app.job_queue.run_repeating(run_proactive_check, interval=21600, first=15)
+    # Check rules every 30 seconds so scheduled_time reminders trigger right on time
+    app.job_queue.run_repeating(run_proactive_check, interval=30, first=10)
 
     logger.info("Bot is running...")
     app.run_polling()

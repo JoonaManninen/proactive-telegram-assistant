@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -112,6 +113,30 @@ def get_chat_id() -> int | None:
         ).fetchone()
     return int(row["value"]) if row else None
 
+def save_location(lat: float, lon: float) -> None:
+    """Saves your latest GPS coordinates from Telegram into SQLite."""
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('latitude', ?)",
+            (str(lat),),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('longitude', ?)",
+            (str(lon),),
+        )
+
+def get_location() -> tuple[float, float]:
+    """
+    Returns saved (lat, lon) from SQLite if you shared your location in Telegram,
+    otherwise falls back to .env or Helsinki defaults.
+    """
+    with get_conn() as conn:
+        lat_row = conn.execute("SELECT value FROM settings WHERE key = 'latitude'").fetchone()
+        lon_row = conn.execute("SELECT value FROM settings WHERE key = 'longitude'").fetchone()
+
+    lat = float(lat_row["value"]) if lat_row else float(os.getenv("LATITUDE", "60.1699"))
+    lon = float(lon_row["value"]) if lon_row else float(os.getenv("LONGITUDE", "24.9384"))
+    return lat, lon
 
 def get_all_state() -> dict[str, Any]:
     """Reads all tracked items and watch rules from SQLite and parses their JSON fields."""
@@ -208,3 +233,8 @@ def snooze_rule(rule_id: int, hours: int = 48) -> None:
         conn.execute(
             "UPDATE watch_rules SET snoozed_until = ? WHERE id = ?", (until, rule_id)
         )
+
+def deactivate_rule(rule_id: int) -> None:
+    """Turns off a one-time reminder after it fires so it doesn't repeat."""
+    with get_conn() as conn:
+        conn.execute("UPDATE watch_rules SET active = 0 WHERE id = ?", (rule_id,))

@@ -1,15 +1,10 @@
-import os
 import httpx
+from core.database import get_location
 
 
 async def get_48h_forecast() -> dict:
-    """
-    Calls the free Open-Meteo API (no API key needed) and returns
-    the current temperature plus the min/max temperatures over the next 48 hours.
-    """
-    # Read coordinates from .env (defaults to Helsinki, Finland)
-    lat = float(os.getenv("LATITUDE", "60.1699"))
-    lon = float(os.getenv("LONGITUDE", "24.9384"))
+    """Fetches the 48-hour forecast using your Telegram-shared location (or Helsinki default)."""
+    lat, lon = get_location()
 
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
